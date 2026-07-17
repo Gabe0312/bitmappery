@@ -372,6 +372,15 @@
                 <a v-t="'help'" href="https://www.igorski.nl/bitmappery/help" target="_blank" class="title" @click="close()"></a>
             </li>
         </ul>
+        <button
+            type="button"
+            v-tooltip.left="sidebarHidden ? $t( 'showSidebar' ) : $t( 'hideSidebar' )"
+            class="sidebar-button"
+            :title="sidebarHidden ? $t( 'showSidebar' ) : $t( 'hideSidebar' )"
+            @click="$emit( 'toggle-sidebar' )"
+        >
+            <span>{{ sidebarHidden ? 'Open sidebar' : 'Hide sidebar' }}</span>
+        </button>
         <!-- fullscreen button -->
         <button
             v-if="supportsFullscreen"
@@ -414,7 +423,13 @@ import sharedMessages from "@/messages.json"; // for CloudServiceConnector
 import messages from "./messages.json";
 
 export default {
-    emits: [ "rescale" ],
+    emits: [ "rescale", "toggle-sidebar" ],
+    props: {
+        sidebarHidden: {
+            type: Boolean,
+            default: false,
+        },
+    },
     i18n: { messages, sharedMessages },
     mixins: [ CloudServiceConnector, ImageToDocumentManager ],
     components: {
@@ -738,6 +753,28 @@ h1 {
         position: absolute;
         top: #{math.div( variables.$menu-height, 2 ) - 10px};
         right: variables.$spacing-medium;
+    }
+}
+
+.sidebar-button {
+    cursor: pointer;
+    margin-right: variables.$spacing-small;
+    padding: variables.$spacing-xxsmall variables.$spacing-small;
+    border: 1px solid colors.$color-lines-dark;
+    border-radius: 999px;
+    background: rgba( 0, 0, 0, 0.15 );
+    color: #FFF;
+    font-size: 90%;
+
+    &:hover {
+        background: rgba( 255, 255, 255, 0.12 );
+        border-color: colors.$color-lines;
+    }
+
+    @include mixins.mobile() {
+        position: absolute;
+        top: #{math.div( variables.$menu-height, 2 ) - 11px};
+        right: #{variables.$spacing-medium + 56px};
     }
 }
 </style>

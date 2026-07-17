@@ -159,12 +159,15 @@ export default {
 .options-panel-wrapper {
     @include panel.panel();
     height: auto;
-    overflow: initial !important;
+    min-height: 100px;
+    overflow: auto;
 
     @include mixins.large() {
         &.collapsed {
             width: 100%;
             height: panel.$collapsed-panel-height !important;
+            min-height: panel.$collapsed-panel-height;
+            overflow: hidden;
         }
     }
 

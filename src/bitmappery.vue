@@ -22,7 +22,11 @@
  */
 <template>
     <div id="app" ref="app">
-        <header-menu @rescale="scaleContainer" />
+        <header-menu
+            @rescale="scaleContainer"
+            :sidebar-hidden="sidebarHidden"
+            @toggle-sidebar="toggleSidebar"
+        />
         <section class="main">
             <toolbox
                 ref="toolbox"
@@ -38,10 +42,51 @@
             <div
                 ref="panels"
                 class="panels"
-                :class="{ 'collapsed': !openedPanels.length }"
+                :class="{
+                    'collapsed': !openedPanels.length,
+                    'sidebar-hidden': desktopLayout && sidebarHidden,
+                }"
+                :style="panelsStyle"
             >
-                <tool-options-panel class="tool-options-panel" />
-                <layer-panel class="layer-panel" />
+                <button
+                    type="button"
+                    v-show="desktopLayout && openedPanels.length"
+                    class="panels-width-resizer"
+                    :class="{ 'is-resizing': !!panelsWidthResize }"
+                    role="separator"
+                    tabindex="0"
+                    :aria-label="sidebarHidden ? 'Show editor sidebar' : 'Resize or hide editor sidebar'"
+                    :title="sidebarHidden ? 'Show sidebar' : 'Drag to resize; click to hide'"
+                    aria-orientation="vertical"
+                    aria-valuemin="240"
+                    :aria-valuemax="panelsMaxWidth"
+                    :aria-valuenow="displayedPanelsWidth"
+                    @keydown="resizePanelsWidthWithKeyboard"
+                    @pointerdown="startPanelsWidthResize"
+                ></button>
+                <tool-options-panel
+                    v-show="!desktopLayout || !sidebarHidden"
+                    class="tool-options-panel"
+                    :style="toolOptionsPanelStyle"
+                />
+                <div
+                    v-show="desktopLayout && !sidebarHidden && toolOptionsOpened"
+                    class="panel-resizer"
+                    :class="{ 'is-resizing': !!panelResize }"
+                    role="separator"
+                    tabindex="0"
+                    aria-label="Resize tool options panel"
+                    aria-orientation="horizontal"
+                    aria-valuemin="100"
+                    :aria-valuemax="toolOptionsMaxHeight"
+                    :aria-valuenow="displayedToolOptionsHeight"
+                    @keydown="resizePanelWithKeyboard"
+                    @pointerdown="startPanelResize"
+                ></div>
+                <layer-panel
+                    v-show="!desktopLayout || !sidebarHidden"
+                    class="layer-panel"
+                />
             </div>
         </section>
         <!-- dialog window used for information messages, alerts and confirmations -->
@@ -68,6 +113,7 @@
 </template>
 
 <script lang="ts">
+import { PANEL_TOOL_OPTIONS } from "@/definitions/panel-types";
 import { type Component, defineAsyncComponent } from "vue";
 import { mapState, mapGetters, mapMutations, mapActions } from "vuex";
 import HeaderMenu from "@/components/menus/header-menu/header-menu.vue";
@@ -95,6 +141,56 @@ import {
 } from "@/definitions/modal-windows";
 
 let lastDocumentId: string | undefined;
+
+const MIN_TOOL_OPTIONS_HEIGHT = 100;
+const MIN_LAYER_PANEL_HEIGHT = 120;
+const PANEL_RESIZER_HEIGHT = 8;
+const MIN_PANELS_WIDTH = 240;
+const MAX_PANELS_WIDTH = 600;
+const MIN_DOCUMENT_WIDTH = 240;
+const DESKTOP_LAYOUT_OVERHEAD = 110;
+const MOBILE_WIDTH = 640;
+const TOOL_OPTIONS_HEIGHT_STORAGE_KEY = "bitmappery.toolOptionsHeight";
+const PANELS_WIDTH_STORAGE_KEY = "bitmappery.panelsWidth";
+const SIDEBAR_HIDDEN_STORAGE_KEY = "bitmappery.sidebarHidden";
+const HIDDEN_SIDEBAR_WIDTH = 0;
+const CLICK_DRAG_THRESHOLD = 4;
+
+const clamp = ( value: number, min: number, max: number ): number => Math.min( Math.max( value, min ), max );
+
+function getStoredPanelSize( key: string, fallback: number ): number {
+    try {
+        const value = Number( localStorage.getItem( key ));
+        return Number.isFinite( value ) && value > 0 ? value : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
+function storePanelSize( key: string, value: number ): void {
+    try {
+        localStorage.setItem( key, `${Math.round( value )}` );
+    } catch {
+        // Storage can be unavailable in private browsing modes; resizing should still work for the session.
+    }
+}
+
+function getStoredBoolean( key: string, fallback: boolean ): boolean {
+    try {
+        const value = localStorage.getItem( key );
+        return value === null ? fallback : value === "true";
+    } catch {
+        return fallback;
+    }
+}
+
+function storeBoolean( key: string, value: boolean ): void {
+    try {
+        localStorage.setItem( key, `${value}` );
+    } catch {
+        // Storage can be unavailable in private browsing modes.
+    }
+}
 
 // wrapper for loading dynamic components with custom loading states
 type IAsyncComponent = { component: Promise<Component>};
@@ -127,6 +223,22 @@ export default {
     },
     data: () => ({
         docWidth: "100%",
+        toolOptionsHeight: 220,
+        panelsWidth: 320,
+        sidebarHidden: false,
+        panelResize: null as null | {
+            pointerId: number;
+            startY: number;
+            startHeight: number;
+            maxHeight: number;
+        },
+        panelsWidthResize: null as null | {
+            pointerId: number;
+            startX: number;
+            startWidth: number;
+            maxWidth: number;
+            moved: boolean;
+        },
     }),
     computed: {
         ...mapState([
@@ -205,6 +317,53 @@ export default {
         showLoader(): boolean {
             return this.isLoading || renderState.pending > 0;
         },
+
+        toolOptionsOpened(): boolean {
+            return this.openedPanels.includes( PANEL_TOOL_OPTIONS );
+        },
+        desktopLayout(): boolean {
+            return this.windowSize.width > MOBILE_WIDTH;
+        },
+        toolOptionsMaxHeight(): number {
+            return Math.max(
+                MIN_TOOL_OPTIONS_HEIGHT,
+                this.windowSize.height - DESKTOP_LAYOUT_OVERHEAD - MIN_LAYER_PANEL_HEIGHT - PANEL_RESIZER_HEIGHT,
+            );
+        },
+        panelsMaxWidth(): number {
+            return Math.max(
+                MIN_PANELS_WIDTH,
+                Math.min( MAX_PANELS_WIDTH, this.windowSize.width - DESKTOP_LAYOUT_OVERHEAD - MIN_DOCUMENT_WIDTH ),
+            );
+        },
+        displayedToolOptionsHeight(): number {
+            return clamp( this.toolOptionsHeight, MIN_TOOL_OPTIONS_HEIGHT, this.toolOptionsMaxHeight );
+        },
+        displayedPanelsWidth(): number {
+            return clamp( this.panelsWidth, MIN_PANELS_WIDTH, this.panelsMaxWidth );
+        },
+        toolOptionsPanelStyle(): Record<string, string> {
+            if ( !this.desktopLayout || this.sidebarHidden || !this.toolOptionsOpened ) {
+                return {};
+            }
+            const height = `${this.displayedToolOptionsHeight}px`;
+            return {
+                height,
+                flexBasis: height,
+            };
+        },
+        panelsStyle(): Record<string, string> {
+            if ( !this.desktopLayout ) {
+                return {};
+            }
+            if ( this.sidebarHidden ) {
+                return { width: `${HIDDEN_SIDEBAR_WIDTH}px` };
+            }
+            if ( !this.openedPanels.length ) {
+                return {};
+            }
+            return { width: `${this.displayedPanelsWidth}px` };
+        },
     },
     watch: {
         activeDocument( activeDocument: Document ): void {
@@ -236,6 +395,12 @@ export default {
         openedPanels(): void {
             this.$nextTick( this.scaleContainer );
         },
+        panelsWidth(): void {
+            this.$nextTick( this.scaleContainer );
+        },
+        sidebarHidden(): void {
+            this.$nextTick( this.scaleContainer );
+        },
     },
     async created(): Promise<void> {
         await this.setupServices( this.$t );
@@ -253,6 +418,7 @@ export default {
         }
     },
     mounted(): void {
+        this.restorePanelLayout();
         if ( import.meta.env.MODE === "production" ) {
             window.onbeforeunload = e => {
                 if ( !!this.activeDocument ) {
@@ -306,6 +472,10 @@ export default {
             event.stopPropagation();
         }, false );
     },
+    beforeUnmount(): void {
+        this.removePanelResizeListeners();
+        this.removePanelsWidthResizeListeners();
+    },
     methods: {
         ...mapMutations([
             "addNewDocument",
@@ -343,6 +513,201 @@ export default {
             this.docWidth = `calc(100% - ${toolboxWidth + optionsPanelWidth + 16}px)`;
             this.$nextTick(() => this.$refs.documentCanvas?.calcIdealDimensions());
         },
+
+        restorePanelLayout(): void {
+            this.toolOptionsHeight = clamp(
+                getStoredPanelSize( TOOL_OPTIONS_HEIGHT_STORAGE_KEY, this.toolOptionsHeight ),
+                MIN_TOOL_OPTIONS_HEIGHT,
+                this.toolOptionsMaxHeight,
+            );
+            this.panelsWidth = clamp(
+                getStoredPanelSize( PANELS_WIDTH_STORAGE_KEY, this.panelsWidth ),
+                MIN_PANELS_WIDTH,
+                this.panelsMaxWidth,
+            );
+            this.sidebarHidden = getStoredBoolean( SIDEBAR_HIDDEN_STORAGE_KEY, false );
+        },
+
+        startPanelResize( event: PointerEvent ): void {
+            if ( event.button !== 0 ) {
+                return;
+            }
+            const handle = event.currentTarget as HTMLElement;
+            const toolPanel = handle.previousElementSibling as HTMLElement;
+            const panels = handle.parentElement as HTMLElement;
+            const panelsHeight = panels.getBoundingClientRect().height;
+
+            this.panelResize = {
+                pointerId: event.pointerId,
+                startY: event.clientY,
+                startHeight: toolPanel.getBoundingClientRect().height,
+                maxHeight: Math.max(
+                    MIN_TOOL_OPTIONS_HEIGHT,
+                    panelsHeight - MIN_LAYER_PANEL_HEIGHT - PANEL_RESIZER_HEIGHT,
+                ),
+            };
+
+            window.addEventListener( "pointermove", this.resizePanel );
+            window.addEventListener( "pointerup", this.stopPanelResize );
+            window.addEventListener( "pointercancel", this.stopPanelResize );
+            document.body.classList.add( "panel-resizing" );
+            event.preventDefault();
+        },
+
+        resizePanel( event: PointerEvent ): void {
+            if ( !this.panelResize || event.pointerId !== this.panelResize.pointerId ) {
+                return;
+            }
+            const movement = event.clientY - this.panelResize.startY;
+            const requestedHeight = this.panelResize.startHeight + movement;
+
+            this.toolOptionsHeight = Math.min(
+                Math.max( MIN_TOOL_OPTIONS_HEIGHT, requestedHeight ),
+                this.panelResize.maxHeight,
+            );
+        },
+
+        stopPanelResize( event: PointerEvent ): void {
+            if ( !this.panelResize || event.pointerId !== this.panelResize.pointerId ) {
+                return;
+            }
+            this.panelResize = null;
+            storePanelSize( TOOL_OPTIONS_HEIGHT_STORAGE_KEY, this.toolOptionsHeight );
+            this.removePanelResizeListeners();
+        },
+
+        resizePanelWithKeyboard( event: KeyboardEvent ): void {
+            const step = event.shiftKey ? 50 : 10;
+            let height = this.displayedToolOptionsHeight;
+
+            switch ( event.key ) {
+                default:
+                    return;
+                case "ArrowUp":
+                    height -= step;
+                    break;
+                case "ArrowDown":
+                    height += step;
+                    break;
+                case "Home":
+                    height = MIN_TOOL_OPTIONS_HEIGHT;
+                    break;
+                case "End":
+                    height = this.toolOptionsMaxHeight;
+                    break;
+            }
+            this.toolOptionsHeight = clamp( height, MIN_TOOL_OPTIONS_HEIGHT, this.toolOptionsMaxHeight );
+            storePanelSize( TOOL_OPTIONS_HEIGHT_STORAGE_KEY, this.toolOptionsHeight );
+            event.preventDefault();
+        },
+
+        removePanelResizeListeners(): void {
+            window.removeEventListener( "pointermove", this.resizePanel );
+            window.removeEventListener( "pointerup", this.stopPanelResize );
+            window.removeEventListener( "pointercancel", this.stopPanelResize );
+            document.body.classList.remove( "panel-resizing" );
+        },
+
+        startPanelsWidthResize( event: PointerEvent ): void {
+            if ( event.button !== 0 ) {
+                return;
+            }
+            const handle = event.currentTarget as HTMLElement;
+            const panels = handle.parentElement as HTMLElement;
+            const main = panels.parentElement as HTMLElement;
+            const toolbox = main.querySelector( ".toolbox" ) as HTMLElement;
+            const availableWidth = main.getBoundingClientRect().width
+                - toolbox.getBoundingClientRect().width
+                - MIN_DOCUMENT_WIDTH
+                - 16;
+
+            this.panelsWidthResize = {
+                pointerId: event.pointerId,
+                startX: event.clientX,
+                startWidth: this.sidebarHidden ? this.displayedPanelsWidth : panels.getBoundingClientRect().width,
+                maxWidth: Math.max( MIN_PANELS_WIDTH, Math.min( MAX_PANELS_WIDTH, availableWidth )),
+                moved: false,
+            };
+
+            window.addEventListener( "pointermove", this.resizePanelsWidth );
+            window.addEventListener( "pointerup", this.stopPanelsWidthResize );
+            window.addEventListener( "pointercancel", this.stopPanelsWidthResize );
+            document.body.classList.add( "panels-width-resizing" );
+            event.preventDefault();
+        },
+
+        resizePanelsWidth( event: PointerEvent ): void {
+            if ( !this.panelsWidthResize || event.pointerId !== this.panelsWidthResize.pointerId ) {
+                return;
+            }
+            const movement = this.panelsWidthResize.startX - event.clientX;
+            if ( Math.abs( movement ) < CLICK_DRAG_THRESHOLD ) {
+                return;
+            }
+            this.panelsWidthResize.moved = true;
+            this.sidebarHidden = false;
+            const requestedWidth = this.panelsWidthResize.startWidth + movement;
+            this.panelsWidth = clamp( requestedWidth, MIN_PANELS_WIDTH, this.panelsWidthResize.maxWidth );
+        },
+
+        stopPanelsWidthResize( event: PointerEvent ): void {
+            if ( !this.panelsWidthResize || event.pointerId !== this.panelsWidthResize.pointerId ) {
+                return;
+            }
+            const wasClick = !this.panelsWidthResize.moved;
+            this.panelsWidthResize = null;
+            if ( wasClick ) {
+                this.toggleSidebar();
+            } else {
+                storePanelSize( PANELS_WIDTH_STORAGE_KEY, this.panelsWidth );
+                storeBoolean( SIDEBAR_HIDDEN_STORAGE_KEY, false );
+            }
+            this.removePanelsWidthResizeListeners();
+        },
+
+        toggleSidebar(): void {
+            this.sidebarHidden = !this.sidebarHidden;
+            storeBoolean( SIDEBAR_HIDDEN_STORAGE_KEY, this.sidebarHidden );
+        },
+
+        resizePanelsWidthWithKeyboard( event: KeyboardEvent ): void {
+            const step = event.shiftKey ? 50 : 10;
+            let width = this.displayedPanelsWidth;
+
+            switch ( event.key ) {
+                default:
+                    return;
+                case " ":
+                case "Enter":
+                    this.toggleSidebar();
+                    event.preventDefault();
+                    return;
+                case "ArrowLeft":
+                    width += step;
+                    break;
+                case "ArrowRight":
+                    width -= step;
+                    break;
+                case "Home":
+                    width = MIN_PANELS_WIDTH;
+                    break;
+                case "End":
+                    width = this.panelsMaxWidth;
+                    break;
+            }
+            this.sidebarHidden = false;
+            storeBoolean( SIDEBAR_HIDDEN_STORAGE_KEY, false );
+            this.panelsWidth = clamp( width, MIN_PANELS_WIDTH, this.panelsMaxWidth );
+            storePanelSize( PANELS_WIDTH_STORAGE_KEY, this.panelsWidth );
+            event.preventDefault();
+        },
+
+        removePanelsWidthResizeListeners(): void {
+            window.removeEventListener( "pointermove", this.resizePanelsWidth );
+            window.removeEventListener( "pointerup", this.stopPanelsWidthResize );
+            window.removeEventListener( "pointercancel", this.stopPanelsWidthResize );
+            document.body.classList.remove( "panels-width-resizing" );
+        },
     }
 };
 </script>
@@ -364,7 +729,7 @@ export default {
 #app {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    background-image: linear-gradient(to bottom, colors.$color-bg-dark 35%, colors.$color-bg-light 90%);
+    background-color: teal;
     height: 100%;
     font-size: 14px;
     @include mixins.noSelect();
@@ -385,7 +750,7 @@ export default {
         left: 0;
         width: 100%;
         height: 100%;
-        background-color: rgba(0,0,0,.5);
+        background-color: rgba(0, 0, 0, 0.5);
         z-index: variables.$z-blind;
     }
 
@@ -420,20 +785,48 @@ export default {
         .panels {
             display: inline-flex;
             flex-direction: column;
+            position: relative;
             height: calc(100% - ( variables.$spacing-small + variables.$spacing-xsmall ));
+
+            &:not(.collapsed):not(.sidebar-hidden) {
+                min-width: 240px;
+                max-width: 600px;
+            }
+
+            &.sidebar-hidden {
+                min-width: 0;
+                max-width: 0;
+                overflow: visible;
+                background-color: transparent;
+
+                .panels-width-resizer {
+                    left: 0;
+                    width: 12px;
+                    cursor: pointer;
+                    background-color: colors.$color-bg-dark;
+                    border: none;
+
+                    &::after {
+                        left: 5px;
+                        background-color: colors.$color-1;
+                    }
+                }
+            }
             
             .tool-options-panel {
-                flex: 0 0 auto; // expand to fit content
-                min-height: 220px;
+                flex: 0 0 auto;
+                min-height: 100px;
+                overflow: hidden;
 
                 &.collapsed {
                     min-height: auto;
                 }
             }
             .layer-panel {
-                flex: 1;
+                flex: 1 1 0;
                 min-height: 0;
-                margin-top: variables.$spacing-small;
+                overflow: hidden;
+                margin-top: 0;
             }
         }
 
@@ -442,6 +835,76 @@ export default {
         }
         .panels {
             width: 320px;
+        }
+        .panels-width-resizer {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: -5px;
+            width: 10px;
+            cursor: col-resize;
+            touch-action: none;
+            user-select: none;
+            z-index: 2;
+
+            &::after {
+                content: "";
+                position: absolute;
+                top: 0;
+                bottom: 0;
+                left: 4px;
+                width: 2px;
+                background-color: colors.$color-lines-dark;
+                transition: background-color 150ms ease;
+            }
+
+            &:hover::after,
+            &:active::after,
+            &.is-resizing::after,
+            &:focus-visible::after {
+                background-color: colors.$color-1;
+            }
+
+            &:focus-visible {
+                outline: 2px solid colors.$color-1;
+                outline-offset: -2px;
+            }
+        }
+        .panel-resizer {
+            flex: 0 0 8px;
+            position: relative;
+            width: 100%;
+            height: 8px;
+            min-height: 8px;
+            cursor: row-resize;
+            touch-action: none;
+            user-select: none;
+            background-color: colors.$color-lines-dark;
+            transition: background-color 150ms ease;
+
+            &::after {
+                content: "";
+                position: absolute;
+                top: 3px;
+                left: 50%;
+                width: 40px;
+                height: 2px;
+                border-radius: 1px;
+                background-color: colors.$color-lines;
+                transform: translateX(-50%);
+            }
+
+            &:hover,
+            &:active,
+            &.is-resizing,
+            &:focus-visible {
+                background-color: colors.$color-1;
+            }
+
+            &:focus-visible {
+                outline: 2px solid colors.$color-1;
+                outline-offset: -2px;
+            }
         }
     }
 
@@ -457,6 +920,8 @@ export default {
         .panels {
             position: fixed;
             width: 100%;
+            min-width: 0 !important;
+            max-width: none !important;
             max-height: 50%;
             bottom: 0;
             overflow-y: scroll;
@@ -481,6 +946,23 @@ export default {
             height: calc(100% - #{variables.$menu-height * 3 });
             margin: 0;
         }
+        .panel-resizer,
+        .panels-width-resizer {
+            display: none;
+        }
     }
+}
+
+body.panel-resizing,
+body.panels-width-resizing {
+    user-select: none !important;
+}
+
+body.panel-resizing {
+    cursor: row-resize !important;
+}
+
+body.panels-width-resizing {
+    cursor: col-resize !important;
 }
 </style>
